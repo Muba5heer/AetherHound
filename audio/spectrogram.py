@@ -1,45 +1,64 @@
-
-import numpy as np
-import matplotlib.pyplot as plt
-from scipy.io import wavfile
-from scipy.signal import spectrogram
+import argparse
+import sys
 from pathlib import Path
+import matplotlib
+import numpy as np
+from scipy.signal import spectrogram
 
-audio_path = Path("data/processed/filtered_audio.wav")
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-if not audio_path.exists():
-    print("Audio file not found. Run signal_processing.py first.")
-    exit()
+from audio.audio_preprocessing import load_wav_audio
 
-sample_rate, audio = wavfile.read(audio_path)
+AUDIO_PATH = ROOT / "data" / "processed" / "filtered_audio.wav"
+OUTPUT_PATH = ROOT / "data" / "processed" / "spectrogram.png"
 
-if audio.ndim == 2:
-    audio = audio.mean(axis=1)
 
-audio = audio.astype(float)
+def main():
+    parser = argparse.ArgumentParser(description="Generate AetherHound audio spectrogram.")
+    parser.add_argument(
+        "--no-show",
+        action="store_true",
+        help="Save spectrogram.png without opening an interactive plot window.",
+    )
+    args = parser.parse_args()
 
-frequencies, times, power = spectrogram(
-    audio,
-    fs=sample_rate,
-    nperseg=1024,
-    noverlap=512
-)
+    if args.no_show:
+        matplotlib.use("Agg")
 
-power_db = 10 * np.log10(power + 1e-10)
+    import matplotlib.pyplot as plt
 
-plt.figure(figsize=(12, 6))
-plt.pcolormesh(times, frequencies, power_db, shading="auto")
+    if not AUDIO_PATH.exists():
+        print("Audio file not found. Run signal_processing.py first.")
+        raise SystemExit(1)
 
-plt.title("AetherHound Audio Spectrogram")
-plt.xlabel("Time (seconds)")
-plt.ylabel("Frequency (Hz)")
-plt.colorbar(label="Power (dB)")
+    sample_rate, audio = load_wav_audio(AUDIO_PATH)
+    frequencies, times, power = spectrogram(
+        audio,
+        fs=sample_rate,
+        nperseg=1024,
+        noverlap=512,
+    )
+    power_db = 10 * np.log10(power + 1e-10)
 
-plt.tight_layout()
+    plt.figure(figsize=(12, 6))
+    plt.pcolormesh(times, frequencies, power_db, shading="auto")
+    plt.title("AetherHound Audio Spectrogram")
+    plt.xlabel("Time (seconds)")
+    plt.ylabel("Frequency (Hz)")
+    plt.colorbar(label="Power (dB)")
+    plt.tight_layout()
 
-output_path = Path("data/processed/spectrogram.png")
-plt.savefig(output_path)
+    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(OUTPUT_PATH)
+    print("Spectrogram saved successfully:", OUTPUT_PATH)
 
-print("Spectrogram saved successfully:", output_path)
+    if args.no_show:
+        plt.close()
+    else:
+        plt.show()
 
-plt.show()
+
+if __name__ == "__main__":
+    main()

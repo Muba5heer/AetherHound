@@ -1,119 +1,92 @@
-
-import os
 import json
+import sys
 from datetime import datetime
-import pandas as pd
+from pathlib import Path
 import joblib
+import pandas as pd
 
-BASE_DIR = os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__))
-)
+BASE_DIR = Path(__file__).resolve().parents[1]
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
-# Load trained model
-MODEL_PATH = os.path.join(
-    BASE_DIR, "models", "anomaly_model.pkl"
-)
+from models.ml_utils import align_features_to_model
 
-saved_data = joblib.load(MODEL_PATH)
+MODEL_PATH = BASE_DIR / "models" / "anomaly_model.pkl"
+FEATURE_PATH = BASE_DIR / "data" / "processed" / "audio_features.csv"
+REPORT_DIR = BASE_DIR / "reports"
+OUTPUT_FILE = REPORT_DIR / "latest_prediction.json"
 
-model = saved_data["model"]
-expected_columns = saved_data["feature_columns"]
 
-# Load extracted audio features
-FEATURE_PATH = os.path.join(
-    BASE_DIR, "data", "processed", "audio_features.csv"
-)
+def main():
+    saved_data = joblib.load(MODEL_PATH)
+    model = saved_data["model"]
+    expected_columns = saved_data["feature_columns"]
 
-df = pd.read_csv(FEATURE_PATH)
+    df = pd.read_csv(FEATURE_PATH)
+    X = align_features_to_model(df, expected_columns)
 
-# Match feature names with training dataset
-aliases = {
-    "zero_crossing_rate": "zcr",
-    "spectral_centroid": "centroid",
-    "spectral_bandwidth": "bandwidth",
-    "spectral_rolloff": "rolloff"
-}
+    predictions = model.predict(X)
+    probabilities = model.predict_proba(X)
 
-def normalize(name):
-    name = name.strip().lower().replace(" ", "_")
-    return aliases.get(name, name)
-
-# Normalize input feature names
-df.columns = [normalize(c) for c in df.columns]
-
-# Normalize expected training feature names
-column_map = {
-    normalize(c): c for c in expected_columns
-}
-
-# Check that all required features exist
-missing = [
-    c for c in expected_columns
-    if normalize(c) not in df.columns
-]
-
-if missing:
-    raise ValueError(
-        f"Missing required audio features: {missing}"
-    )
-
-# Arrange features in training order
-X = df[
-    [normalize(c) for c in expected_columns]
-].copy()
-
-X.columns = expected_columns
-
-# Predict audio category
-predictions = model.predict(X)
-probabilities = model.predict_proba(X)
-
-print("\nAETHERHOUND AUDIO ANALYSIS")
-print("--------------------------")
-
-anomaly_index = list(model.classes_).index(1)
-
-# Store prediction results
-results = []
-
-for i, prediction in enumerate(predictions):
-
-    if prediction == 0:
-        result = "NORMAL AUDIO"
-    else:
-        result = "POTENTIAL ANOMALY DETECTED"
-
-    score = probabilities[i][anomaly_index] * 100
-
-    print(f"Result: {result}")
-    print(f"Anomaly model score: {score:.2f}%")
+    print("\nAETHERHOUND AUDIO ANALYSIS")
     print("--------------------------")
 
-    results.append({
-        "recording_number": i + 1,
-        "prediction": result,
-        "anomaly_score": round(float(score), 2)
-    })
+    anomaly_index = list(model.classes_).index(1)
+    results = []
 
-print("Audio analysis completed!")
+    for i, prediction in enumerate(predictions):
+        result = "NORMAL AUDIO" if prediction == 0 else "POTENTIAL ANOMALY DETECTED"
+        score = float(probabilities[i][anomaly_index] * 100)
 
-# Save prediction results as JSON
-REPORT_DIR = os.path.join(BASE_DIR, "reports")
-os.makedirs(REPORT_DIR, exist_ok=True)
+        entry = {
+            "recording_number": i + 1,
+            "prediction": result,
+            "anomaly_score": round(score, 2),
+        }
 
-OUTPUT_FILE = os.path.join(
-    REPORT_DIR, "latest_prediction.json"
-)
+        if "Window_Start_Sec" in df.columns and "Window_End_Sec" in df.columns:
+            start_s = float(df.iloc[i]["Window_Start_Sec"])
+            end_s = float(df.iloc[i]["Window_End_Sec"])
+            entry["window_start_sec"] = start_s
+            entry["window_end_sec"] = end_s
+            print(f"Window {i + 1} ({start_s:.1f}s - {end_s:.1f}s): {result} ({score:.2f}%)")
+        else:
+            print(f"Result: {result}")
+            print(f"Anomaly model score: {score:.2f}%")
+            print("--------------------------")
 
-prediction_data = {
-    "timestamp": datetime.now().astimezone().isoformat(),
-    "results": results
-}
+        results.append(entry)
 
-with open(OUTPUT_FILE, "w", encoding="utf-8") as file:
-    json.dump(prediction_data, file, indent=4)
+    anomalous_count = sum(1 for r in results if r["prediction"] != "NORMAL AUDIO")
+    max_score = max((r["anomaly_score"] for r in results), default=0.0)
+    overall_prediction = (
+        "POTENTIAL ANOMALY DETECTED" if anomalous_count > 0 else "NORMAL AUDIO"
+    )
 
-print("\nPrediction results saved successfully!")
-print("Saved at:", OUTPUT_FILE)
+    print("--------------------------")
+    print(
+        f"Overall Verdict: {overall_prediction} "
+        f"(max window score: {max_score:.2f}%, anomalous windows: {anomalous_count}/{len(results)})"
+    )
+    print("Audio analysis completed!")
+
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    prediction_data = {
+        "timestamp": datetime.now().astimezone().isoformat(),
+        "overall": {
+            "prediction": overall_prediction,
+            "max_anomaly_score": max_score,
+            "anomalous_windows": anomalous_count,
+            "total_windows": len(results),
+        },
+        "results": results,
+    }
+    with open(OUTPUT_FILE, "w", encoding="utf-8") as file:
+        json.dump(prediction_data, file, indent=4)
+
+    print("\nPrediction results saved successfully!")
+    print("Saved at:", OUTPUT_FILE)
 
 
+if __name__ == "__main__":
+    main()

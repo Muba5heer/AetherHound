@@ -1,92 +1,104 @@
-
-import os
+import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
-import librosa
 from scipy.io.wavfile import write
 
-# Dataset folders
-normal_folder = "data/raw/simulated/normal"
-anomaly_folder = "data/raw/simulated/anomalous"
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-os.makedirs(normal_folder, exist_ok=True)
-os.makedirs(anomaly_folder, exist_ok=True)
+from audio.audio_features import extract_audio_features
+from audio.audio_preprocessing import DEFAULT_SAMPLE_RATE, preprocess_audio
 
-SAMPLE_RATE = 44100
+NORMAL_FOLDER = ROOT / "data" / "raw" / "simulated" / "normal"
+ANOMALY_FOLDER = ROOT / "data" / "raw" / "simulated" / "anomalous"
+OUTPUT_CSV = ROOT / "data" / "processed" / "training_dataset.csv"
+
+SAMPLE_RATE = DEFAULT_SAMPLE_RATE
 DURATION = 5
 SAMPLES = SAMPLE_RATE * DURATION
-
-dataset = []
-
-def extract_features(audio):
-    rms = np.mean(librosa.feature.rms(y=audio))
-    zcr = np.mean(librosa.feature.zero_crossing_rate(y=audio))
-    centroid = np.mean(librosa.feature.spectral_centroid(
-        y=audio, sr=SAMPLE_RATE
-    ))
-    bandwidth = np.mean(librosa.feature.spectral_bandwidth(
-        y=audio, sr=SAMPLE_RATE
-    ))
-    rolloff = np.mean(librosa.feature.spectral_rolloff(
-        y=audio, sr=SAMPLE_RATE
-    ))
-
-    mfcc = librosa.feature.mfcc(
-        y=audio, sr=SAMPLE_RATE, n_mfcc=13
-    )
-    mfcc_values = np.mean(mfcc, axis=1)
-
-    features = {
-        "RMS": rms,
-        "ZCR": zcr,
-        "Centroid": centroid,
-        "Bandwidth": bandwidth,
-        "Rolloff": rolloff
-    }
-
-    for i, value in enumerate(mfcc_values):
-        features[f"MFCC_{i+1}"] = value
-
-    return features
+PAIRS_TO_GENERATE = 60
 
 
-# Generate 50 normal and 50 simulated anomaly samples
-for i in range(50):
+def _generate_normal_sample(t: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Synthesize varied benign room hum and broadband ambient noise."""
+    noise_amp = float(rng.uniform(0.001, 0.01))
+    noise = noise_amp * rng.standard_normal(len(t))
+    if rng.random() < 0.35:
+        # Pure broadband ambient hiss without strong tonal hum
+        return noise
+    hum_freq = float(rng.choice([60.0, 120.0, 180.0]))
+    hum_amp = float(rng.uniform(0.002, 0.025))
+    return hum_amp * np.sin(2 * np.pi * hum_freq * t) + noise
 
-    # Normal audio: low-level noise and hum
+
+def _generate_anomaly_sample(
+    t: np.ndarray, mode: int, rng: np.random.Generator
+) -> np.ndarray:
+    """Synthesize pulsed audible, FSK, or near-ultrasonic covert-channel signals."""
+    noise = float(rng.uniform(0.003, 0.01)) * rng.standard_normal(len(t))
+    if mode == 0:
+        carrier = float(rng.uniform(1800.0, 4500.0))
+        pulse_hz = float(rng.uniform(5.0, 15.0))
+        pulse = (np.sin(2 * np.pi * pulse_hz * t) > 0).astype(float)
+        return 0.03 * np.sin(2 * np.pi * carrier * t) * pulse + noise
+    if mode == 1:
+        f_low = float(rng.uniform(2000.0, 2600.0))
+        f_high = f_low + float(rng.uniform(800.0, 1400.0))
+        baud = float(rng.uniform(6.0, 14.0))
+        bits = (np.sin(2 * np.pi * baud * t) > 0).astype(float)
+        freq = np.where(bits > 0.5, f_low, f_high)
+        phase = 2 * np.pi * np.cumsum(freq) / SAMPLE_RATE
+        return 0.025 * np.sin(phase) + noise
+    # Mode 2: near-ultrasonic covert beacon (18-20 kHz)
+    carrier = float(rng.uniform(18000.0, 20000.0))
+    pulse_hz = float(rng.uniform(4.0, 10.0))
+    pulse = (np.sin(2 * np.pi * pulse_hz * t) > 0).astype(float)
+    return 0.025 * np.sin(2 * np.pi * carrier * t) * pulse + noise
+
+
+def main():
+    NORMAL_FOLDER.mkdir(parents=True, exist_ok=True)
+    ANOMALY_FOLDER.mkdir(parents=True, exist_ok=True)
+    OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(42)
     t = np.arange(SAMPLES) / SAMPLE_RATE
-    normal = (
-        0.02 * np.sin(2 * np.pi * 120 * t)
-        + 0.01 * np.random.randn(SAMPLES)
-    )
+    dataset = []
 
-    # Simulated anomaly: pulsed high-frequency tone
-    pulse = (np.sin(2 * np.pi * 10 * t) > 0).astype(float)
-    anomaly = (
-        0.03 * np.sin(2 * np.pi * 2500 * t) * pulse
-        + 0.01 * np.random.randn(SAMPLES)
-    )
+    # Generate 60 normal and 60 simulated anomaly samples (20 per anomaly mode)
+    for i in range(PAIRS_TO_GENERATE):
+        normal = _generate_normal_sample(t, rng)
+        anomaly = _generate_anomaly_sample(t, mode=i % 3, rng=rng)
 
-    for audio, folder, label in [
-        (normal, normal_folder, 0),
-        (anomaly, anomaly_folder, 1)
-    ]:
-        audio = np.clip(audio, -1, 1)
-        filename = os.path.join(folder, f"sample_{i}.wav")
+        for audio, folder, label in [
+            (normal, NORMAL_FOLDER, 0),
+            (anomaly, ANOMALY_FOLDER, 1),
+        ]:
+            clipped = np.clip(audio, -1, 1)
+            filename = folder / f"sample_{i}.wav"
+            write(
+                str(filename),
+                SAMPLE_RATE,
+                (clipped * 32767).astype(np.int16),
+            )
 
-        write(filename, SAMPLE_RATE,
-              (audio * 32767).astype(np.int16))
+            processed = preprocess_audio(
+                clipped, sample_rate=SAMPLE_RATE, apply_bandpass=True
+            )
+            features = extract_audio_features(processed, sample_rate=SAMPLE_RATE)
+            features["label"] = label
+            dataset.append(features)
 
-        features = extract_features(audio)
-        features["label"] = label
-        dataset.append(features)
+    df = pd.DataFrame(dataset)
+    df.to_csv(OUTPUT_CSV, index=False)
 
-# Save feature dataset
-df = pd.DataFrame(dataset)
-os.makedirs("data/processed", exist_ok=True)
-df.to_csv("data/processed/training_dataset.csv", index=False)
+    print("Dataset generated successfully!")
+    print("Total samples:", len(df))
+    print(df["label"].value_counts().sort_index())
+    print("Saved:", OUTPUT_CSV)
 
-print("Dataset generated successfully!")
-print("Total samples:", len(df))
-print(df["label"].value_counts())
-print("Saved: data/processed/training_dataset.csv")
+
+if __name__ == "__main__":
+    main()

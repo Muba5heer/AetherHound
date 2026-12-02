@@ -1,63 +1,70 @@
-
-import librosa
-import numpy as np
-import pandas as pd
+import argparse
+import sys
 from pathlib import Path
+import pandas as pd
 
-# Input audio file
-audio_path = "data/processed/filtered_audio.wav"
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-# Load audio
-audio, sample_rate = librosa.load(
-    audio_path,
-    sr=None,
-    mono=True
+from audio.audio_features import (
+    extract_features_from_file,
+    extract_windowed_features_from_file,
 )
 
-print("Audio loaded successfully!")
-print("Sample rate:", sample_rate)
+AUDIO_PATH = ROOT / "data" / "processed" / "filtered_audio.wav"
+OUTPUT_PATH = ROOT / "data" / "processed" / "audio_features.csv"
 
-# Extract audio features
-rms = librosa.feature.rms(y=audio)[0]
-zcr = librosa.feature.zero_crossing_rate(y=audio)[0]
-centroid = librosa.feature.spectral_centroid(
-    y=audio, sr=sample_rate
-)[0]
-bandwidth = librosa.feature.spectral_bandwidth(
-    y=audio, sr=sample_rate
-)[0]
-rolloff = librosa.feature.spectral_rolloff(
-    y=audio, sr=sample_rate
-)[0]
 
-# Extract MFCC features
-mfcc = librosa.feature.mfcc(
-    y=audio,
-    sr=sample_rate,
-    n_mfcc=13
-)
+def main():
+    parser = argparse.ArgumentParser(
+        description="Extract acoustic features from filtered_audio.wav."
+    )
+    parser.add_argument(
+        "--single-window",
+        action="store_true",
+        help="Extract a single whole-clip feature row instead of sliding windows.",
+    )
+    parser.add_argument(
+        "--window-sec",
+        type=float,
+        default=2.0,
+        help="Sliding window duration in seconds (default: 2.0).",
+    )
+    parser.add_argument(
+        "--hop-sec",
+        type=float,
+        default=1.0,
+        help="Sliding window step size in seconds (default: 1.0).",
+    )
+    args = parser.parse_args()
 
-# Calculate average values
-features = {
-    "RMS": np.mean(rms),
-    "Zero_Crossing_Rate": np.mean(zcr),
-    "Spectral_Centroid": np.mean(centroid),
-    "Spectral_Bandwidth": np.mean(bandwidth),
-    "Spectral_Rolloff": np.mean(rolloff)
-}
+    if not AUDIO_PATH.exists():
+        raise FileNotFoundError(
+            f"Filtered audio not found: {AUDIO_PATH}. Run signal_processing.py first."
+        )
 
-# Add 13 MFCC values
-for i in range(13):
-    features[f"MFCC_{i+1}"] = np.mean(mfcc[i])
+    # filtered_audio.wav has already passed through signal_processing.py's bandpass filter.
+    if args.single_window:
+        rows = [extract_features_from_file(AUDIO_PATH, apply_bandpass=False)]
+    else:
+        rows = extract_windowed_features_from_file(
+            AUDIO_PATH,
+            apply_bandpass=False,
+            window_sec=args.window_sec,
+            hop_sec=args.hop_sec,
+        )
 
-# Convert features into a table
-df = pd.DataFrame([features])
+    df = pd.DataFrame(rows)
+    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(OUTPUT_PATH, index=False)
 
-# Save features
-output_path = Path("data/processed/audio_features.csv")
-df.to_csv(output_path, index=False)
+    print("Audio loaded and features extracted successfully!")
+    print(f"Extracted {len(df)} window(s).")
+    print("\n--- EXTRACTED AUDIO FEATURES ---")
+    print(df.to_string(index=False))
+    print("\nFeatures saved successfully:", OUTPUT_PATH)
 
-print("\n--- EXTRACTED AUDIO FEATURES ---")
-print(df.to_string(index=False))
 
-print("\nFeatures saved successfully:", output_path)
+if __name__ == "__main__":
+    main()

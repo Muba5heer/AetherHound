@@ -1,100 +1,111 @@
-import os
-import pandas as pd
-import joblib
+import argparse
 from pathlib import Path
-
-
-
-from sklearn.model_selection import train_test_split
+import joblib
+import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
-    confusion_matrix
+    confusion_matrix,
 )
+from sklearn.model_selection import train_test_split
 
-# Find project directory
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = Path(__file__).resolve().parents[1]
+MIXED_DATASET = ROOT / "data" / "processed" / "training_dataset_mixed.csv"
+SIMULATED_DATASET = ROOT / "data" / "processed" / "training_dataset.csv"
+TEST_FILE = ROOT / "data" / "processed" / "test_dataset.csv"
+MODEL_PATH = ROOT / "models" / "anomaly_model.pkl"
 
-# Load generated dataset
-dataset_path = os.path.join(
-    BASE_DIR, "data", "processed", "training_dataset.csv"
-)
 
-df = pd.read_csv(dataset_path)
+def main():
+    parser = argparse.ArgumentParser(description="Train AetherHound anomaly detector.")
+    parser.add_argument(
+        "--simulated-only",
+        action="store_true",
+        help="Train only on simulated training_dataset.csv instead of mixed data.",
+    )
+    args = parser.parse_args()
 
-print("Dataset loaded successfully!")
-print("Dataset shape:", df.shape)
+    if args.simulated_only:
+        dataset_path = SIMULATED_DATASET
+    elif MIXED_DATASET.exists():
+        dataset_path = MIXED_DATASET
+    else:
+        print(
+            f"Warning: {MIXED_DATASET} not found; falling back to {SIMULATED_DATASET}."
+        )
+        dataset_path = SIMULATED_DATASET
 
-# Separate features and labels
-X = df.drop(columns=["label"])
-y = df["label"]
+    if not dataset_path.exists():
+        raise FileNotFoundError(f"Training dataset not found: {dataset_path}")
 
-# Split dataset into training and testing data
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y,
-    test_size=0.2,
-    random_state=42,
-    stratify=y
-)
+    df = pd.read_csv(dataset_path).dropna().drop_duplicates()
 
-print("Training samples:", len(X_train))
-print("Testing samples:", len(X_test))
+    print("Dataset loaded successfully:", dataset_path)
+    print("Dataset shape:", df.shape)
+    print("Label distribution:\n", df["label"].value_counts().sort_index())
 
-# Create Random Forest model
-model = RandomForestClassifier(
-    n_estimators=200,
-    random_state=42,
-    class_weight="balanced"
-)
+    X = df.drop(columns=["label"])
+    y = df["label"].astype(int)
 
-# Train model
-print("\nTraining model...")
-model.fit(X_train, y_train)
-# Save test dataset
-# Save test dataset
-TEST_FILE = Path(BASE_DIR) / "data" / "processed" / "test_dataset.csv"
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.2,
+        random_state=42,
+        stratify=y,
+    )
 
-TEST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    print("\nTraining samples:", len(X_train))
+    print("Testing samples:", len(X_test))
 
-test_output = X_test.copy()
-test_output["label"] = y_test
+    model = RandomForestClassifier(
+        n_estimators=200,
+        random_state=42,
+        class_weight="balanced",
+    )
 
-test_output.to_csv(TEST_FILE, index=False)
+    print("\nTraining model...")
+    model.fit(X_train, y_train)
 
-print("Test dataset saved:", TEST_FILE)
+    TEST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    test_output = X_test.copy()
+    test_output["label"] = y_test
+    test_output.to_csv(TEST_FILE, index=False)
+    print("Test dataset saved:", TEST_FILE)
 
-# Make predictions
-predictions = model.predict(X_test)
+    predictions = model.predict(X_test)
+    accuracy = accuracy_score(y_test, predictions)
 
-# Evaluate model
-accuracy = accuracy_score(y_test, predictions)
+    print("\nMODEL EVALUATION")
+    print("-" * 25)
+    print("Accuracy:", round(accuracy * 100, 2), "%")
+    print("\nClassification Report:")
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            labels=[0, 1],
+            target_names=["Normal", "Anomalous"],
+            zero_division=0,
+        )
+    )
+    print("Confusion Matrix:")
+    print(confusion_matrix(y_test, predictions, labels=[0, 1]))
 
-print("\nMODEL EVALUATION")
-print("-------------------------")
-print("Accuracy:", round(accuracy * 100, 2), "%")
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(
+        {
+            "model": model,
+            "feature_columns": list(X.columns),
+            "training_dataset": str(dataset_path.relative_to(ROOT)),
+        },
+        MODEL_PATH,
+    )
 
-print("\nClassification Report:")
-print(classification_report(
-    y_test,
-    predictions,
-    target_names=["Normal", "Anomalous"],
-    zero_division=0
-))
+    print("\nModel saved successfully!")
+    print("Location:", MODEL_PATH)
 
-print("Confusion Matrix:")
-print(confusion_matrix(y_test, predictions))
 
-# Save trained model and feature column order
-model_folder = os.path.join(BASE_DIR, "models")
-os.makedirs(model_folder, exist_ok=True)
-
-model_path = os.path.join(model_folder, "anomaly_model.pkl")
-
-joblib.dump({
-    "model": model,
-    "feature_columns": list(X.columns)
-}, model_path)
-
-print("\nModel saved successfully!")
-print("Location:", model_path)
+if __name__ == "__main__":
+    main()
