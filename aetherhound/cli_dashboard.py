@@ -33,19 +33,21 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from autoencoder import (
+from .autoencoder import (
     DEFAULT_CONSECUTIVE_K,
     DEFAULT_MODEL_PATH,
     AnomalyDetector,
     DetectionResult,
 )
-from dsp_pipeline import (
+from .cpp_dsp import downsample_max_2d, dsp_backend_name
+from .dsp_pipeline import (
     DEFAULT_IPC_ENDPOINT,
     DSPConfig,
     SignalPipeline,
 )
 
-DEFAULT_LOG_PATH = Path("logs/detections.json")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_LOG_PATH = REPO_ROOT / "logs" / "detections.json"
 
 # Unicode block glyphs requested for spectrum waterfall rendering
 WATERFALL_GLYPHS = np.array(list(" ▂▃▄▅▆▇█"))
@@ -59,6 +61,57 @@ WATERFALL_COLORS = (
     "dark_orange",
     "bold bright_red",
 )
+
+
+class BuzzerController:
+    """
+    Non-blocking local alert buzzer supporting terminal bell (\\a), Windows
+    system beep (`winsound.Beep`), and optional Raspberry Pi GPIO buzzer pin.
+    """
+
+    def __init__(self, enable_bell: bool = True, buzzer_pin: Optional[int] = None) -> None:
+        self.enable_bell = enable_bell
+        self.buzzer_pin = buzzer_pin
+        self._gpio_buzzer = None
+        if enable_bell and buzzer_pin is not None:
+            try:
+                from gpiozero import Buzzer  # type: ignore
+
+                self._gpio_buzzer = Buzzer(int(buzzer_pin))
+            except Exception:
+                self._gpio_buzzer = None
+
+    def trigger(self) -> None:
+        if not self.enable_bell:
+            return
+        sys.stdout.write("\a")
+        sys.stdout.flush()
+
+        def _beep_async() -> None:
+            if self._gpio_buzzer is not None:
+                try:
+                    self._gpio_buzzer.beep(on_time=0.12, off_time=0.05, n=1, background=False)
+                    return
+                except Exception:
+                    pass
+            if sys.platform == "win32":
+                try:
+                    import winsound
+
+                    winsound.Beep(1850, 120)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_beep_async, daemon=True).start()
+
+    def close(self) -> None:
+        if self._gpio_buzzer is not None:
+            try:
+                self._gpio_buzzer.off()
+                self._gpio_buzzer.close()
+            except Exception:
+                pass
+            self._gpio_buzzer = None
 
 
 class ForensicLogger:
@@ -114,7 +167,9 @@ class ForensicLogger:
             except OSError:
                 pass
 
-    def update(self, result: DetectionResult, source_tag: str) -> bool:
+    def update(
+        self, result: DetectionResult, source_tag: str, rack_id: str = "RACK-01"
+    ) -> bool:
         """
         Update active episode state from a DetectionResult.
         Returns True on the exact transition into a new confirmed alert episode.
@@ -137,6 +192,7 @@ class ForensicLogger:
                     "threshold": result.threshold,
                     "frame_count": 1,
                     "source": source_tag,
+                    "rack_id": rack_id,
                 }
                 self._next_id += 1
             else:
@@ -170,6 +226,7 @@ class ForensicLogger:
             "duration_sec": round(duration, 3),
             "frame_count": int(ep["frame_count"]),
             "source": ep["source"],
+            "rack_id": ep.get("rack_id", "RACK-01"),
         }
         self.events.append(record)
         self._active_episode = None
@@ -197,6 +254,8 @@ class AetherHoundDashboard:
         waterfall_rows: int = 16,
         target_fps: float = 34.0,
         enable_bell: bool = True,
+        rack_id: str = "RACK-01",
+        buzzer_pin: Optional[int] = None,
     ) -> None:
         self.detector = detector
         self.pipeline = pipeline
@@ -204,6 +263,9 @@ class AetherHoundDashboard:
         self.waterfall_rows = waterfall_rows
         self.target_fps = target_fps
         self.enable_bell = enable_bell
+        self.rack_id = rack_id
+        self.buzzer = BuzzerController(enable_bell=enable_bell, buzzer_pin=buzzer_pin)
+        self.dsp_backend = dsp_backend_name()
 
         self.n_fft = detector.n_fft
         self.ring_buffer = np.zeros(
@@ -231,21 +293,10 @@ class AetherHoundDashboard:
         matrix_2d: np.ndarray, target_cols: int
     ) -> np.ndarray:
         """
-        Vectorized bin-wise max pooling across frequency axis so narrowband
-        covert spikes are preserved at any terminal width.
+        Bin-wise max pooling across frequency axis (C++17 accelerated when built,
+        NumPy fallback otherwise) so narrowband spikes are preserved at any width.
         """
-        rows, n_bins = matrix_2d.shape
-        if target_cols >= n_bins:
-            return matrix_2d
-        # Group into target_cols contiguous buckets via index boundaries
-        edges = np.linspace(0, n_bins, target_cols + 1, dtype=np.int32)
-        out = np.empty((rows, target_cols), dtype=np.float32)
-        for c in range(target_cols):
-            lo, hi = int(edges[c]), int(edges[c + 1])
-            if hi <= lo:
-                hi = min(n_bins, lo + 1)
-            out[:, c] = matrix_2d[:, lo:hi].max(axis=1)
-        return out
+        return downsample_max_2d(matrix_2d, target_cols)
 
     def _render_banner(self) -> Panel:
         now_t = time.monotonic()
@@ -262,11 +313,11 @@ class AetherHoundDashboard:
             )
             border = "green3"
 
+        dsp_tag = "C++" if "C++" in self.dsp_backend else "NP"
         subtitle = Text(
-            f"  |  SRC: {self.source_tag:<12s}  |  "
-            f"UI: {self.render_fps:4.1f} FPS  |  "
-            f"DSP: {self.dsp_fps:5.1f} frames/s  |  "
-            f"PEAK: {self.latest_result.peak_freq_hz / 1000.0:+6.2f} kHz",
+            f" | {self.rack_id} | {self.source_tag} ({dsp_tag}) | "
+            f"{self.render_fps:4.1f} FPS | "
+            f"{self.latest_result.peak_freq_hz / 1000.0:+.1f} kHz",
             style="bold cyan" if not self.latest_result.alert_active else "bold yellow",
         )
         combined = Text.assemble(banner_txt, subtitle)
@@ -505,7 +556,7 @@ class AetherHoundDashboard:
                         break
                     frame, tag = item
                     res = self.detector.evaluate(frame)
-                    rising_edge = self.logger.update(res, tag)
+                    rising_edge = self.logger.update(res, tag, rack_id=self.rack_id)
 
                     self.latest_result = res
                     self.source_tag = tag
@@ -520,8 +571,7 @@ class AetherHoundDashboard:
                     if rising_edge and self.enable_bell:
                         now_b = time.monotonic()
                         if now_b - last_bell_time >= 0.8:
-                            sys.stdout.write("\a")
-                            sys.stdout.flush()
+                            self.buzzer.trigger()
                             last_bell_time = now_b
 
                 if batch_peak_frame is not None:
@@ -560,6 +610,8 @@ def run_dashboard(
     target_fps: float = 34.0,
     duration: float = 0.0,
     enable_bell: bool = True,
+    rack_id: str = "RACK-01",
+    buzzer_pin: Optional[int] = None,
 ) -> int:
     """Start the DSP pipeline, autoencoder detector, forensic logger, and Rich UI."""
     detector = AnomalyDetector(
@@ -584,6 +636,7 @@ def run_dashboard(
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_sigint)
 
+    dash: Optional[AetherHoundDashboard] = None
     try:
         with SignalPipeline(dsp_cfg) as pipe:
             dash = AetherHoundDashboard(
@@ -592,9 +645,13 @@ def run_dashboard(
                 logger=logger,
                 target_fps=target_fps,
                 enable_bell=enable_bell,
+                rack_id=rack_id,
+                buzzer_pin=buzzer_pin,
             )
             dash.run(stop_event=stop_event, duration=duration)
     finally:
+        if dash is not None:
+            dash.buzzer.close()
         logger.close()
 
     return 0
@@ -616,7 +673,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--source",
-        choices=("auto", "ipc", "sim", "rtlsdr", "pyaudio"),
+        choices=("auto", "ipc", "sim", "rtlsdr", "hackrf", "pyaudio"),
         default="auto",
         help="Signal input mode (default: auto).",
     )
@@ -646,7 +703,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-bell",
         action="store_true",
-        help="Disable terminal bell (\\a) on alert.",
+        help="Disable terminal bell (\\a) and buzzer on alert.",
+    )
+    parser.add_argument(
+        "--rack-id",
+        default="RACK-01",
+        help="Physical server rack identifier for alert localization (default: RACK-01).",
+    )
+    parser.add_argument(
+        "--buzzer-pin",
+        type=int,
+        default=None,
+        help="Optional Raspberry Pi BCM GPIO pin for local hardware buzzer.",
     )
     return parser
 
@@ -662,6 +730,8 @@ def main(argv: list[str] | None = None) -> int:
         target_fps=args.fps,
         duration=args.duration,
         enable_bell=not args.no_bell,
+        rack_id=args.rack_id,
+        buzzer_pin=args.buzzer_pin,
     )
 
 

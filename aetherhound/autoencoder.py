@@ -26,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-from dsp_pipeline import (
+from .dsp_pipeline import (
     DEFAULT_DB_MAX,
     DEFAULT_DB_MIN,
     DEFAULT_IPC_ENDPOINT,
@@ -36,8 +36,9 @@ from dsp_pipeline import (
     SignalPipeline,
 )
 
-DEFAULT_BASELINE_PATH = Path("data/baseline.npy")
-DEFAULT_MODEL_PATH = Path("models/aetherhound_ae.pth")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BASELINE_PATH = REPO_ROOT / "data" / "baseline.npy"
+DEFAULT_MODEL_PATH = REPO_ROOT / "models" / "aetherhound_ae.pth"
 DEFAULT_CONSECUTIVE_K = 5
 
 
@@ -246,6 +247,8 @@ def train_autoencoder(
     learning_rate: float = 1e-3,
     latent_dim: int = 32,
     sample_rate: float = SAMPLE_RATE,
+    sigma_mult: float = 3.0,
+    jitter_std: float = 0.015,
 ) -> dict:
     """
     Train the PyTorch autoencoder exclusively on baseline spectrogram frames,
@@ -292,7 +295,13 @@ def train_autoencoder(
         epoch_loss = 0.0
         for (batch,) in loader:
             batch = batch.to(device)
-            recon = model(batch)
+            # Denoising augmentation: mild ambient jitter makes reconstruction resilient to random room pops
+            noisy_in = batch
+            if jitter_std > 0.0:
+                noisy_in = torch.clamp(
+                    batch + jitter_std * torch.randn_like(batch), 0.0, 1.0
+                )
+            recon = model(noisy_in)
             loss = F.mse_loss(recon, batch)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -302,7 +311,7 @@ def train_autoencoder(
         if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
             print(f"  [epoch {epoch:02d}/{epochs:02d}] train_mse={epoch_loss:.6f}")
 
-    # Compute per-frame baseline validation MSE distribution (mu + 3*sigma)
+    # Compute per-frame baseline validation MSE distribution (mu + sigma_mult * sigma)
     model.eval()
     with torch.inference_mode():
         val_in = val_tensor.to(device)
@@ -311,7 +320,8 @@ def train_autoencoder(
 
     mu_loss = float(np.mean(per_frame_mse))
     sigma_loss = float(np.std(per_frame_mse))
-    threshold = float(mu_loss + 3.0 * sigma_loss)
+    threshold = float(mu_loss + float(sigma_mult) * sigma_loss)
+    val_fp_rate = float(np.mean(per_frame_mse > threshold))
 
     m_path = Path(model_path)
     m_path.parent.mkdir(parents=True, exist_ok=True)
@@ -332,7 +342,8 @@ def train_autoencoder(
 
     print(
         f"[train] Validation MSE: mu={mu_loss:.6f}, sigma={sigma_loss:.6f}, "
-        f"threshold (mu+3*sigma)={threshold:.6f}"
+        f"threshold (mu+{sigma_mult:g}*sigma)={threshold:.6f}, "
+        f"single_frame_fp={val_fp_rate * 100:.2f}%"
     )
     print(f"[train] Saved model & threshold metadata -> {m_path}")
     return payload
@@ -370,9 +381,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--source",
-        choices=("sim", "ipc", "auto"),
+        choices=("sim", "ipc", "auto", "rtlsdr", "hackrf", "pyaudio"),
         default="sim",
         help="Signal source used during --record-baseline (default: sim).",
+    )
+    parser.add_argument(
+        "--sigma-mult",
+        type=float,
+        default=3.0,
+        help="Threshold sigma multiplier mu + k*sigma (default: 3.0).",
     )
     parser.add_argument(
         "--endpoint",
@@ -411,6 +428,7 @@ def main(argv: list[str] | None = None) -> int:
             baseline_path=args.baseline_path,
             model_path=args.model_path,
             epochs=args.epochs,
+            sigma_mult=args.sigma_mult,
         )
 
     return 0

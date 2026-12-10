@@ -1,0 +1,17 @@
+[Unit]
+Description=AetherHound Air-Gapped RF & Acoustic Covert Channel Detector
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/AetherHound
+ExecStartPre=/usr/bin/python3 /opt/AetherHound/cpp/build.py
+ExecStart=/usr/bin/python3 /opt/AetherHound/main.py detect --source rtlsdr --rack-id RACK-01 --buzzer-pin 18
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

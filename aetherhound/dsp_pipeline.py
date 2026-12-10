@@ -32,6 +32,8 @@ import numpy as np
 import zmq
 from gnuradio import analog, blocks, fft, filter, gr, zeromq
 
+from .cpp_dsp import dsp_backend_name, log_db_normalize
+
 SAMPLE_RATE = 48_000.0
 N_FFT = 256
 DEFAULT_IPC_ENDPOINT = "tcp://127.0.0.1:5555"
@@ -73,18 +75,19 @@ def build_hardware_source(config: DSPConfig):
 
     Returns a GNU Radio source block outputting `gr.sizeof_gr_complex` items.
     """
-    if config.mode == "rtlsdr":
+    if config.mode in ("rtlsdr", "hackrf"):
         try:
             import osmosdr  # type: ignore
 
-            src = osmosdr.source(args="numchan=1")
+            dev_args = "hackrf=0" if config.mode == "hackrf" else "numchan=1"
+            src = osmosdr.source(args=dev_args)
             src.set_sample_rate(config.sample_rate)
             src.set_center_freq(config.sdr_center_freq, 0)
             src.set_gain(config.sdr_gain, 0)
             return src
-        except ImportError as exc:
+        except Exception as exc:
             raise RuntimeError(
-                "RTL-SDR mode requested, but 'osmosdr' (gnuradio-osmosdr) or SDR hardware "
+                f"{config.mode.upper()} mode requested, but 'osmosdr' or physical SDR hardware "
                 "is unavailable. Use --source auto/ipc/sim for laptop testing."
             ) from exc
 
@@ -147,11 +150,8 @@ class SpectrogramSink(gr.sync_block):
         if n_vecs == 0:
             return 0
 
-        # Vectorized log-power conversion and fixed-scale [0, 1] normalization
-        db = 10.0 * np.log10(np.maximum(batch, 1e-12))
-        norm_batch = np.clip((db - self.db_min) * self.db_inv_span, 0.0, 1.0).astype(
-            np.float32
-        )
+        # Vectorized log-power conversion and fixed-scale [0, 1] normalization (C++17 or NumPy)
+        norm_batch = log_db_normalize(batch, self.db_min, self.db_inv_span)
 
         now = time.monotonic()
         self.last_frame_time = now
@@ -225,7 +225,7 @@ class AetherHoundFlowgraph(gr.top_block):
             self.connect(self.noise_src, self.throttle)
             self.source = self.throttle
             source_tag = "SIM-BASELINE"
-        elif source_kind in ("rtlsdr", "pyaudio"):
+        elif source_kind in ("rtlsdr", "hackrf", "pyaudio"):
             hw = build_hardware_source(config)
             if isinstance(hw, tuple):
                 self.connect(hw[0], hw[1])
@@ -322,7 +322,7 @@ class SignalPipeline:
         elif mode == "sim":
             self._sim_tb = AetherHoundFlowgraph(self.config, "sim", self.sim_queue)
             self._sim_tb.start()
-        elif mode in ("rtlsdr", "pyaudio"):
+        elif mode in ("rtlsdr", "hackrf", "pyaudio"):
             self._ipc_tb = AetherHoundFlowgraph(self.config, mode, self.ipc_queue)
             self._ipc_tb.start()
         else:
@@ -418,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AetherHound GNU Radio DSP Pipeline")
     parser.add_argument(
         "--source",
-        choices=("auto", "ipc", "sim", "rtlsdr", "pyaudio"),
+        choices=("auto", "ipc", "sim", "rtlsdr", "hackrf", "pyaudio"),
         default="auto",
         help="Signal input mode (default: auto).",
     )

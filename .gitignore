@@ -4,6 +4,10 @@ __pycache__/
 venv/
 .env
 *.wav
+# Compiled C++ DSP libraries
+cpp/*.dll
+cpp/*.so
+cpp/*.dylib
 # Trained model and generated reports
 models/*.pkl
 reports/

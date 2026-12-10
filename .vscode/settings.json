@@ -1,4 +1,4 @@
 {
-    "python.defaultInterpreterPath": "C:\\Users\\mubas\\radioconda\\python.exe",
+    "python.defaultInterpreterPath": "${userHome}\\radioconda\\python.exe",
     "python.terminal.activateEnvironment": true
 }
